@@ -20,7 +20,7 @@ class NevenConfig:
     base_url: str = "http://localhost:8420"
 
     # Server Configuration
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8420
     workers: int = 4
     debug: bool = False
@@ -59,7 +59,7 @@ class NevenConfig:
             api_key=os.getenv("NEVEN_API_KEY", ""),
             agent_private_key=os.getenv("NEVEN_AGENT_PRIVATE_KEY", ""),
             base_url=os.getenv("NEVEN_BASE_URL", "http://localhost:8420"),
-            host=os.getenv("NEVEN_HOST", "0.0.0.0"),
+            host=os.getenv("NEVEN_HOST", "127.0.0.1"),
             port=int(os.getenv("NEVEN_PORT", "8420")),
             workers=int(os.getenv("NEVEN_WORKERS", "4")),
             debug=os.getenv("NEVEN_DEBUG", "false").lower() == "true",

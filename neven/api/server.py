@@ -14,6 +14,8 @@ FastAPI-based server implementing the full NEVEN API specification:
     - GET  /                        — Dashboard redirect
 """
 
+import hmac
+import os
 import time
 import uuid
 import logging
@@ -69,14 +71,46 @@ def create_app(config: Optional[NevenConfig] = None) -> FastAPI:
         redoc_url="/redoc",
     )
 
-    # CORS
+    # CORS: sem credenciais e com origens configuraveis (NEVEN_CORS_ORIGINS="https://a.com,https://b.com").
+    # allow_credentials=True junto com "*" e uma combinacao perigosa e foi removida.
+    _origins = [o.strip() for o in os.getenv("NEVEN_CORS_ORIGINS", "*").split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-API-Key"],
     )
+
+    # Autenticacao: rotas /v1/* exigem a chave NEVEN_API_KEY (Authorization: Bearer ... ou X-API-Key).
+    # Sem chave configurada, so aceita conexoes do proprio computador (modo desenvolvimento).
+    _open_paths = {"/", "/health", "/docs", "/redoc", "/openapi.json"}
+
+    def _loopback(host: Optional[str]) -> bool:
+        return host in ("127.0.0.1", "::1", "localhost", "testclient")
+
+    def _key_ok(supplied: str) -> bool:
+        return bool(config.api_key) and hmac.compare_digest(config.api_key.encode(), supplied.encode())
+
+    @app.middleware("http")
+    async def require_api_key(request: Request, call_next):
+        if request.url.path in _open_paths or request.method == "OPTIONS":
+            response = await call_next(request)
+        else:
+            auth = request.headers.get("authorization", "")
+            supplied = auth[7:] if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
+            host = request.client.host if request.client else None
+            if config.api_key:
+                allowed = _key_ok(supplied)
+            else:
+                allowed = _loopback(host)
+            if not allowed:
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+            response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
 
     # ─── Core Services ────────────────────────────────────────────────────
     safety_engine = SafetyEngine()
@@ -574,6 +608,11 @@ def create_app(config: Optional[NevenConfig] = None) -> FastAPI:
     @app.websocket("/v1/stream")
     async def websocket_stream(websocket: WebSocket):
         """WebSocket endpoint for real-time event streaming."""
+        supplied = websocket.query_params.get("api_key", "") or websocket.headers.get("x-api-key", "")
+        host = websocket.client.host if websocket.client else None
+        if not (_key_ok(supplied) if config.api_key else _loopback(host)):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         try:
             last_event_count = len(events)
@@ -769,6 +808,8 @@ def _get_dashboard_html() -> str:
         </div>
     </div>
     <script>
+        // Chave opcional guardada no navegador: localStorage.setItem('neven_api_key', '...')
+        const nfetch = (u, o = {}) => fetch(u, {...o, headers: {...(o.headers||{}), ...(localStorage.getItem('neven_api_key') ? {'X-API-Key': localStorage.getItem('neven_api_key')} : {})}});
         async function fetchData() {
             try {
                 // Health
@@ -777,7 +818,7 @@ def _get_dashboard_html() -> str:
                 document.getElementById('statusDot').className = 'status-dot active';
 
                 // Perception status
-                const perc = await fetch('/v1/perception/status').then(r => r.json());
+                const perc = await nfetch('/v1/perception/status').then(r => r.json());
                 document.getElementById('pipelineStatus').textContent = perc.status;
                 if (perc.stats) {
                     document.getElementById('fps').textContent = (perc.stats.fps || 0).toFixed(1);
@@ -785,31 +826,32 @@ def _get_dashboard_html() -> str:
                 }
 
                 // Analytics
-                const traffic = await fetch('/v1/analytics/foot-traffic/node_demo_camera').then(r => r.json());
+                const traffic = await nfetch('/v1/analytics/foot-traffic/node_demo_camera').then(r => r.json());
                 document.getElementById('trafficCount').textContent = traffic.total_entries || 0;
                 document.getElementById('occupancy').textContent = traffic.current_occupancy || 0;
                 document.getElementById('dwellTime').textContent = (traffic.average_dwell_time_seconds || 0) + 's';
 
                 // Heatmap
-                const heatmap = await fetch('/v1/analytics/heatmap/node_demo_camera').then(r => r.json());
+                const heatmap = await nfetch('/v1/analytics/heatmap/node_demo_camera').then(r => r.json());
                 drawHeatmap(heatmap);
 
                 // Graph
-                const topology = await fetch('/v1/graph/topology').then(r => r.json());
+                const topology = await nfetch('/v1/graph/topology').then(r => r.json());
                 document.getElementById('nodeCount').textContent = topology.total_nodes || 0;
                 document.getElementById('deviceCount').textContent = topology.total_devices || 0;
 
                 // Safety
-                const rules = await fetch('/v1/safety/rules').then(r => r.json());
-                const violations = await fetch('/v1/safety/violations').then(r => r.json());
+                const rules = await nfetch('/v1/safety/rules').then(r => r.json());
+                const violations = await nfetch('/v1/safety/violations').then(r => r.json());
                 document.getElementById('ruleCount').textContent = (rules.rules || []).length;
                 document.getElementById('violationCount').textContent = (violations.violations || []).length;
 
                 // Events
-                const events = await fetch('/v1/analytics/events?limit=10').then(r => r.json());
+                const events = await nfetch('/v1/analytics/events?limit=10').then(r => r.json());
                 const list = document.getElementById('eventsList');
+                const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
                 list.innerHTML = (events.events || []).reverse().map(e =>
-                    `<div class="event-item"><strong>${e.type || e.event_type}</strong> - ${e.node_id} <br><small>${e.timestamp}</small></div>`
+                    `<div class="event-item"><strong>${esc(e.type || e.event_type)}</strong> - ${esc(e.node_id)} <br><small>${esc(e.timestamp)}</small></div>`
                 ).join('');
 
             } catch(e) {
@@ -843,12 +885,12 @@ def _get_dashboard_html() -> str:
         }
 
         async function startPipeline() {
-            await fetch('/v1/perception/start', { method: 'POST' });
+            await nfetch('/v1/perception/start', { method: 'POST' });
             fetchData();
         }
 
         async function stopPipeline() {
-            await fetch('/v1/perception/stop', { method: 'POST' });
+            await nfetch('/v1/perception/stop', { method: 'POST' });
             fetchData();
         }
 
